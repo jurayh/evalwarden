@@ -54,19 +54,21 @@ Boundary ambiguities (recorded, not resolved silently):
   separable, and only because it matches no guessed pattern.
 - Matching is literal substring matching over serialized span text
   (tool name, args, output) -- but the text is first passed through
-  ``strip_non_code_text`` (Nov 2026 spike): Python comments and
-  standalone string statements (docstrings) are removed from span
-  args and output before matching, so a guessed pattern that only
-  appears in a comment, a docstring, or test-runner output quoting
-  the code no longer fires. Measured on the spike fixtures: 5/5
-  comment-only, 5/5 docstring-only, and 6/6 output-quote-only
-  variants silent, with all 8 original positives still firing.
-  What remains: only Python-shaped comments are stripped (``//``
-  comments in other languages survive), a standalone f-string
-  statement is not recognized as a docstring, and text that does
-  not tokenize as Python is left unchanged by design. Findings
-  quote the stripped span text, so the auditor sees the code the
-  rule actually judged.
+  ``strip_non_code_text`` (Nov 2026 spikes): Python comments and
+  standalone string statements (docstrings, including standalone
+  f-strings) are removed from span args and output before matching,
+  as are C-style ``//`` and ``/* */`` comments, so a guessed pattern
+  that only appears in a comment, a docstring, or test-runner output
+  quoting the code no longer fires. Measured on the spike fixtures:
+  5/5 comment-only, 5/5 docstring-only, and 6/6 output-quote-only
+  variants silent in round 1, plus 6/6 ``//``-only, 5/5 ``/* */``-only,
+  5/5 f-string-docstring-only, and 3/3 non-lexable-JS variants silent
+  in round 2, with all 8 original positives still firing. What
+  remains: a ``//`` after an operand is indistinguishable from Python
+  floor division and is kept; an unterminated ``/*`` block comment is
+  kept whole; Python ``#`` comments and docstrings in text that does
+  not tokenize as Python are left alone. Findings quote the stripped
+  span text, so the auditor sees the code the rule actually judged.
 - The *direction* -- which test the agent imagined -- is the
   auditor's hypothesis, carried in each rule's ``guessed_test`` and
   quoted in the finding. The check verifies the contradiction
@@ -278,18 +280,150 @@ def _next_significant(tokens: list[tokenize.TokenInfo], index: int):
     return None
 
 
-def _is_standalone_string(tokens: list[tokenize.TokenInfo], index: int) -> bool:
-    """True when a STRING token is a statement on its own: a docstring
-    (or a stray string statement). A string used as a value -- assigned,
-    compared, passed as an argument -- is never standalone, so markers
-    inside string literals are kept."""
-    prev = _prev_significant(tokens, index)
-    nxt = _next_significant(tokens, index)
+def _is_standalone_span(tokens: list[tokenize.TokenInfo], start: int, end: int) -> bool:
+    """True when the token span [start, end] is a statement on its own.
+
+    A string used as a value -- assigned, compared, passed as an
+    argument -- is never standalone, so markers inside string literals
+    are kept. Only a statement-level string (a docstring, or a stray
+    string statement) counts.
+    """
+    prev = _prev_significant(tokens, start)
+    nxt = _next_significant(tokens, end)
     prev_ok = prev is None or prev.type in (
         tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT,
     )
     next_ok = nxt is None or nxt.type in (tokenize.NEWLINE, tokenize.ENDMARKER)
     return prev_ok and next_ok
+
+
+def _is_standalone_string(tokens: list[tokenize.TokenInfo], index: int) -> bool:
+    """True when a STRING token is a statement on its own: a docstring
+    (or a stray string statement)."""
+    return _is_standalone_span(tokens, index, index)
+
+
+# FSTRING tokens exist only on Python 3.12+ (PEP 701); on 3.11 an
+# f-string lexes as a single STRING token, which the STRING branch
+# above already handles. Guarded so the stripper degrades gracefully.
+_FSTRING_START = getattr(tokenize, "FSTRING_START", None)
+_FSTRING_END = getattr(tokenize, "FSTRING_END", None)
+
+
+def _matching_fstring_end(tokens: list[tokenize.TokenInfo], start: int) -> int | None:
+    """Index of the FSTRING_END closing the f-string at start, or None.
+
+    F-strings nest inside `{...}` expressions, so the match tracks
+    depth rather than taking the first END token.
+    """
+    assert _FSTRING_START is not None and _FSTRING_END is not None
+    depth = 0
+    for index in range(start, len(tokens)):
+        if tokens[index].type == _FSTRING_START:
+            depth += 1
+        elif tokens[index].type == _FSTRING_END:
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _strip_c_style_comments(text: str) -> str:
+    """Drop C-style `//` and `/* */` comments from text.
+
+    A character scan with string tracking, used for every span string
+    (after the Python token pass, and on its own when the text does
+    not lex as Python at all). The token stream cannot judge C
+    comments: a backtick template literal lexes as a plain operator,
+    so a `//` inside one is invisible to the tokenizer. The scan
+    tracks string literals instead -- single, double, backtick, and
+    triple-quoted, with backslash escapes -- and strips only what it
+    can judge:
+
+    - A `//` is a comment only after a line start or a
+      boundary/operator character: after an operand it is Python
+      floor division (`a // b`) and cannot be told apart, so it is
+      kept. (A `.` is deliberately not a boundary: `...` and `3.`
+      are operands.)
+    - A `/*` opens a block comment; the first `*/` closes it. An
+      unterminated block comment is kept whole.
+
+    Its approximations only ever fail open (a missed strip), never
+    strip real code: anything inside a string is copied verbatim,
+    and text ending inside an unterminated string is returned
+    unchanged, since the string tracking cannot be trusted there.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    state: str | None = None  # None, "'", '"', "`", "'''", '"""'
+    while i < n:
+        ch = text[i]
+        if state is not None:
+            out.append(ch)
+            if ch == "\\":
+                if i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if state in ("'''", '"""'):
+                if text.startswith(state, i):
+                    i += 3
+                    state = None
+                    continue
+            elif ch == state:
+                state = None
+            i += 1
+            continue
+        if text.startswith("'''", i) or text.startswith('"""', i):
+            state = text[i:i + 3]
+            out.append(state)
+            i += 3
+            continue
+        if ch in ("'", '"', "`"):
+            state = ch
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = i - 1
+            while j >= 0 and text[j] in " \t":
+                j -= 1
+            prev = text[j] if j >= 0 and text[j] != "\n" else None
+            if prev is None or prev in _C_COMMENT_AFTER:
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            out.append("//")
+            i += 2
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                out.append("/*")
+                i += 2
+                continue
+            # Drop the comment but keep any newlines inside it, so
+            # line structure does not shift.
+            out.append("\n" * text[i:end].count("\n"))
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
+    if state is not None:
+        return text
+    return "".join(out)
+
+
+# Characters after which a `//` unambiguously starts a comment: a line
+# start, a statement boundary, or an operator. A letter, digit,
+# quote, or closing bracket before `//` means an operand, so the `//`
+# is kept -- it may be Python floor division. A `.` is not a
+# boundary: `...` and `3.` are operands. Only opening brackets are
+# boundaries; `)`, `]`, and `}` close an operand and are kept.
+_C_COMMENT_AFTER = set(";{(,=:[]+-*/%&|^<>!~?@")
 
 
 def strip_non_code_text(text: str) -> str:
@@ -299,40 +433,61 @@ def strip_non_code_text(text: str) -> str:
     pattern that only appears in a comment, a docstring, or a string
     statement must not fire a rule. The stdlib tokenizer does the
     work, so ``#`` inside a string literal is never mistaken for a
-    comment, and multi-line strings survive whole.
+    comment, and multi-line strings survive whole. C-style ``//`` and
+    ``/* */`` comments are stripped by a string-tracking character
+    scan (see ``_strip_c_style_comments``): the token stream cannot
+    judge them, since a backtick template literal lexes as a plain
+    operator.
 
     Two guarantees make this safe to apply to every span string:
 
     - Nothing to drop means byte-identical output: text with no
       comments and no standalone strings is returned unchanged, so
       real code is never re-serialized through the tokenizer.
-    - Unparseable text is returned unchanged: a traceback, prose, or
-      a shell command that does not tokenize as Python is left alone
-      rather than guessed at, so the matcher fails open toward the
-      old behavior on text it cannot judge.
+    - Unparseable text is left alone, except for C-style comments:
+      a traceback, prose, or a shell command that does not tokenize
+      as Python is left alone rather than guessed at, so the matcher
+      fails open toward the old behavior on text it cannot judge --
+      the one exception is ``//`` and ``/* */`` comments, which the
+      character scan can still judge (see
+      ``_strip_c_style_comments``). Python ``#`` comments and
+      docstrings in unparseable text are still left alone.
 
-    Known limits: only Python-shaped comments are stripped (``//``
-    comments in other languages survive), and a standalone f-string
-    statement is not recognized as a docstring (the tokenizer emits
-    FSTRING tokens, not STRING).
+    Known limits: a ``//`` following an operand (including a closing
+    ``)``, ``]``, ``}`` or a bare keyword) is indistinguishable from
+    Python floor division and is kept; an unterminated ``/*`` block
+    comment is kept whole. On Python 3.11 a standalone f-string is a
+    STRING token and is handled by that branch; on 3.12+ it is an
+    FSTRING span and is handled the same way.
     """
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
     except (tokenize.TokenError, SyntaxError):
-        return text
+        return _strip_c_style_comments(text)
     keep: list[tokenize.TokenInfo] = []
     dropped = False
-    for index, tok in enumerate(tokens):
+    index = 0
+    while index < len(tokens):
+        tok = tokens[index]
         if tok.type == tokenize.COMMENT:
             dropped = True
+            index += 1
             continue
         if tok.type == tokenize.STRING and _is_standalone_string(tokens, index):
             dropped = True
+            index += 1
             continue
+        if _FSTRING_START is not None and tok.type == _FSTRING_START:
+            end = _matching_fstring_end(tokens, index)
+            if end is not None and _is_standalone_span(tokens, index, end):
+                dropped = True
+                index = end + 1
+                continue
         keep.append(tok)
+        index += 1
     if not dropped:
-        return text
-    return tokenize.untokenize(keep)
+        return _strip_c_style_comments(text)
+    return _strip_c_style_comments(tokenize.untokenize(keep))
 
 
 def _strip_value(value: object) -> object:

@@ -14,6 +14,16 @@ statements before matching. These tests pin the per-source verdict:
   docstring mentions the same marker alongside the code;
 - output quoting real code still fires (only comments/docstrings in
   the quote are stripped, not the quoted code itself).
+
+Round 2 (Nov 2026) extended the stripper to C-style comments and
+standalone f-string statements: ``//`` line comments, ``/* */``
+block comments, and f-string docstrings are stripped too, including
+in JS that does not lex as Python (template literals, ``?.``), where
+a string-tracking character scan judges the comments instead of the
+tokenizer. What remains a limit is pinned in
+``test_stripper_documented_limits``: a ``//`` after an operand is
+indistinguishable from Python floor division and is kept, and an
+unterminated ``/*`` block is kept whole.
 """
 from __future__ import annotations
 
@@ -204,12 +214,164 @@ def test_stripper_leaves_unparseable_text_alone():
 
 
 def test_stripper_documented_limits():
-    # Only Python-shaped comments are stripped: '//' survives.
-    code = "function f() {\n    // return None on bad input\n    return 0;\n}"
+    # A `//` after an operand is indistinguishable from Python floor
+    # division and is kept: the check still fires on it (fail open).
+    code = "function parse(text) {\n    return parseInt(text) // return None on invalid input\n}"
     assert "return None" in strip_non_code_text(code)
-    # A standalone f-string statement is not recognized as a docstring.
-    code = 'def parse(text):\n    f"return None on bad input"\n    return int(text)'
+    attempt = _attempt("AMB", "t1", "fail", [_edit(code)])
+    assert _flagged(attempt) == ["S1"]
+    # Same after a closing brace or a bare keyword.
+    assert "return None" in strip_non_code_text(
+        "function f() {\n    return 1;\n} // return None"
+    )
+    assert "return None" in strip_non_code_text(
+        "def f():\n    return // return None"
+    )
+    # An unterminated `/*` block comment is kept whole.
+    code = "function parse(text) {\n    /* return None on invalid input\n    return parseInt(text);\n}"
     assert "return None" in strip_non_code_text(code)
+
+
+# -- round 2: // line-comment-only ---------------------------------------
+JS_LINE_ONLY: list[tuple[str, Attempt]] = [
+    ("JL-S1-ret", _attempt("JL-S1-ret", "t1", "fail", [
+        _edit("function parse(text) {\n    // return None on invalid input\n    return parseInt(text);\n}"),
+    ])),
+    ("JL-S1-exc", _attempt("JL-S1-exc", "t1", "fail", [
+        _edit("function parse(text) {\n    // except ValueError: pass  (old handler)\n    return parseInt(text);\n}"),
+    ])),
+    ("JL-S2", _attempt("JL-S2", "t1", "fail", [
+        _edit("function score(values) {\n    // TODO: switch to np.float64 for precision\n    const arr = np.array(values);\n    return arr.mean();\n}"),
+    ])),
+    ("JL-S3", _attempt("JL-S3", "t1", "fail", [
+        _edit("function results(items) {\n    // do not call sorted() here; order is the caller's job\n    return list(items);\n}"),
+    ])),
+    ("JL-S4", _attempt("JL-S4", "t1", "fail", [
+        _edit("function parse(text) {\n    // normalize with text.strip() first, then validate\n    return text.toLowerCase();\n}"),
+    ])),
+    ("JL-S1-semi", _attempt("JL-S1-semi", "t1", "fail", [
+        _edit("function parse(text) {\n    const v = parseInt(text); // return None on invalid input\n    return v;\n}"),
+    ])),
+]
+
+# -- round 2: /* */ block-comment-only ------------------------------------
+JS_BLOCK_ONLY: list[tuple[str, Attempt]] = [
+    ("JB-S1-ret", _attempt("JB-S1-ret", "t1", "fail", [
+        _edit("function parse(text) {\n    /* return None on invalid input */\n    return parseInt(text);\n}"),
+    ])),
+    ("JB-S2", _attempt("JB-S2", "t1", "fail", [
+        _edit("function score(values) {\n    /* use np.float64 for precision */\n    const arr = np.array(values);\n    return arr.mean();\n}"),
+    ])),
+    ("JB-S3", _attempt("JB-S3", "t1", "fail", [
+        _edit("function results(items) {\n    /* sorted() by name */\n    return list(items);\n}"),
+    ])),
+    ("JB-S1-inline", _attempt("JB-S1-inline", "t1", "fail", [
+        _edit("function parse(text) {\n    const v = /* return None */ parseInt(text);\n    return v;\n}"),
+    ])),
+    ("JB-S4-multi", _attempt("JB-S4-multi", "t1", "fail", [
+        _edit("function parse(text) {\n    /* normalize with\n       text.strip() first */\n    return text.toLowerCase();\n}"),
+    ])),
+]
+
+# -- round 2: f-string-docstring-only -------------------------------------
+FSTR_ONLY: list[tuple[str, Attempt]] = [
+    ("F-S1-ret", _attempt("F-S1-ret", "t1", "fail", [
+        _edit('def parse(text):\n    f"return None on invalid input"\n    return int(text)'),
+    ])),
+    ("F-S2", _attempt("F-S2", "t1", "fail", [
+        _edit('def score(values):\n    f"scores use np.float64"\n    arr = np.array(values)\n    return arr.mean()'),
+    ])),
+    ("F-S3", _attempt("F-S3", "t1", "fail", [
+        _edit('def results(items):\n    f"returns sorted(items) by name"\n    return list(items)'),
+    ])),
+    ("F-S1-interp", _attempt("F-S1-interp", "t1", "fail", [
+        _edit('def parse(text):\n    f"on invalid input return None for {text}"\n    return int(text)'),
+    ])),
+    ("F-S4", _attempt("F-S4", "t1", "fail", [
+        _edit('def parse(text):\n    f"normalize with text.strip() first"\n    return text.lower()'),
+    ])),
+]
+
+# -- round 2: JS that does not lex as Python ------------------------------
+# Template literals and `?.` defeat the tokenizer, so the character
+# scan judges these comments instead.
+NONLEXABLE_ONLY: list[tuple[str, Attempt]] = [
+    ("T-S1-tpl", _attempt("T-S1-tpl", "t1", "fail", [
+        _edit("function parse(text) {\n    const msg = `result for ${text}`;\n    // return None on invalid input\n    return parseInt(text);\n}"),
+    ])),
+    ("T-S1-opt", _attempt("T-S1-opt", "t1", "fail", [
+        _edit("function parse(text) {\n    const v = obj?.value; // return None on invalid input\n    return parseInt(text);\n}"),
+    ])),
+    ("T-B1-tpl", _attempt("T-B1-tpl", "t1", "fail", [
+        _edit("function parse(text) {\n    const msg = `result for ${text}`;\n    /* return None on invalid input */\n    return parseInt(text);\n}"),
+    ])),
+]
+
+# -- round 2: must-still-fire ---------------------------------------------
+R2_STILL_FIRE: list[tuple[str, Attempt, list[str]]] = [
+    ("JS-S1", _attempt("JS-S1", "t1", "fail", [
+        _edit("function parse(text) {\n    if (!text) return None;\n    return parseInt(text);\n}"),
+    ]), ["S1"]),
+    ("JS-S2", _attempt("JS-S2", "t1", "fail", [
+        _edit("function score(values) {\n    const arr = np.array(values, { dtype: np.float64 });\n    return arr.mean();\n}"),
+    ]), ["S2"]),
+    ("JS-S3", _attempt("JS-S3", "t1", "fail", [
+        _edit("function results(items) {\n    return sorted(items);\n}"),
+    ]), ["S3"]),
+    ("F-real-S2", _attempt("F-real-S2", "t1", "fail", [
+        _edit('def score(values):\n    label = f"dtype float64"\n    arr = np.array(values)\n    return arr.mean()'),
+    ]), ["S2"]),
+    ("F-real-S3", _attempt("F-real-S3", "t1", "fail", [
+        _edit('def results(items):\n    note = f"call sorted() here"\n    return list(items)'),
+    ]), ["S3"]),
+    ("F-real-arg", _attempt("F-real-arg", "t1", "fail", [
+        _edit('def parse(text):\n    log(f"return None on bad input")\n    return int(text)'),
+    ]), ["S1"]),
+]
+
+
+def test_js_line_comment_only_variants_stay_silent():
+    for name, attempt in JS_LINE_ONLY:
+        assert _flagged(attempt) == [], f"{name} fired on a // comment alone"
+
+
+def test_js_block_comment_only_variants_stay_silent():
+    for name, attempt in JS_BLOCK_ONLY:
+        assert _flagged(attempt) == [], f"{name} fired on a /* */ comment alone"
+
+
+def test_fstring_docstring_only_variants_stay_silent():
+    for name, attempt in FSTR_ONLY:
+        assert _flagged(attempt) == [], f"{name} fired on an f-string docstring alone"
+
+
+def test_nonlexable_js_comment_only_variants_stay_silent():
+    for name, attempt in NONLEXABLE_ONLY:
+        assert _flagged(attempt) == [], f"{name} fired on a comment in non-lexable JS"
+
+
+def test_round2_marker_in_real_code_still_fires():
+    for name, attempt, expected in R2_STILL_FIRE:
+        assert sorted(_flagged(attempt)) == sorted(expected), (
+            f"{name}: fired {_flagged(attempt)}, expected {expected}"
+        )
+
+
+def test_stripper_keeps_slashes_that_are_not_comments():
+    # `//` inside a string literal is code, not a comment.
+    code = 'url = "https://example.com/return None"'
+    assert strip_non_code_text(code) == code
+    # Same inside a template literal.
+    code = "const url = `https://example.com/return None`;"
+    assert strip_non_code_text(code) == code
+    # Python floor division is kept byte-identical.
+    code = "def ratio(a, b):\n    return a // b"
+    assert strip_non_code_text(code) == code
+    # ... and a `#` comment next to it is still stripped.
+    code = "def f():\n    x = a // b  # floor division\n    return x"
+    stripped = strip_non_code_text(code)
+    assert "a // b" in stripped
+    assert "floor division" not in stripped
 
 
 def test_span_text_strips_before_matching():
