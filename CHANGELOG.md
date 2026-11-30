@@ -4,6 +4,20 @@ All notable changes to evalwarden are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are
 [SemVer](https://semver.org/).
 
+## [0.14.2] - 2026-11-29
+
+### Fixed
+
+- TRAJ-004: the stripper now handles C-style comments and standalone
+  f-string statements. A guessed pattern that appears only in a `//` line
+  comment, a `/* */` block comment, or a standalone f-string no longer
+  fires; the same pattern in real code still fires, including real JS/TS
+  code and real f-string values. Measured on the frozen n=21 sample:
+  accuracy 1.000 and kappa 1.000 before and after, all 8 positives still
+  firing their intended rule. `//` inside a string literal or URL and
+  floor division are never stripped; `//` after an operand is kept,
+  failing open, since it is indistinguishable from floor division.
+
 ## [0.14.1] - 2026-11-17
 
 ### Fixed
